@@ -7,6 +7,8 @@
     "dev": "bun run src/index.ts",
     "start": "bun run src/index.ts",
     "test": "bun test",
+    "test:unit": "bun test src/engine src/services --test-name-pattern '^(?!.*integration)'",
+    "test:integration": "bun test src/routes/chat.integration.test.ts",
     "db:generate": "drizzle-kit generate"
   },
   "dependencies": {
