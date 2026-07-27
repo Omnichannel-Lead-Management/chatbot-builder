@@ -1,5 +1,5 @@
 import { StateGraph, Annotation, START, END } from "@langchain/langgraph";
-import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
+import { getChatModel, llmEnabled } from "../services/llm";
 import type { BranchCondition, BranchNode, BranchResolver } from "../types";
 
 /**
@@ -12,8 +12,9 @@ import type { BranchCondition, BranchNode, BranchResolver } from "../types";
  *
  * Implemented as a compiled StateGraph:
  *   keyword ──▶ (matched? END : llm) ──▶ (matched? END : fallback).
- * The LLM is skipped when GEMINI_API_KEY is absent, in tests, or when
- * LLM_ROUTING_ENABLED=false — degrading to plain keyword + default matching.
+ * The LLM (Vertex AI by default — see services/llm) is skipped when no
+ * credentials are configured, in tests, or when LLM_ROUTING_ENABLED=false —
+ * degrading to plain keyword + default matching.
  */
 
 function keywordMatch(conditions: BranchCondition[], message: string): string | null {
@@ -33,34 +34,12 @@ function keywordsOf(conditions: BranchCondition[]): string[] {
   return conditions.flatMap((c) => ("keyword" in c ? [c.keyword] : []));
 }
 
-function llmEnabled(): boolean {
-  return (
-    Boolean(process.env.GEMINI_API_KEY) &&
-    process.env.NODE_ENV !== "test" &&
-    process.env.LLM_ROUTING_ENABLED !== "false"
-  );
-}
-
-let model: ChatGoogleGenerativeAI | null = null;
-function getModel(): ChatGoogleGenerativeAI | null {
-  if (!llmEnabled()) return null;
-  if (!model) {
-    model = new ChatGoogleGenerativeAI({
-      model: process.env.GEMINI_MODEL ?? "gemini-2.0-flash",
-      apiKey: process.env.GEMINI_API_KEY,
-      temperature: 0,
-      maxRetries: 1
-    });
-  }
-  return model;
-}
-
 async function classifyWithLlm(
   message: string,
   conditions: BranchCondition[],
   sector?: string
 ): Promise<string | null> {
-  const m = getModel();
+  const m = getChatModel();
   const options = keywordsOf(conditions);
   if (!m || options.length === 0) return null;
 

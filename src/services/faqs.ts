@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { db } from "../db";
 import { faqs, type Faq } from "../db/schema";
-import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
+import { getChatModel } from "./llm";
 
 /**
  * FAQ service — the no-code configuration surface (proposal requirement).
@@ -93,30 +93,8 @@ function keywordMatch(items: Faq[], message: string): Faq | null {
   return null;
 }
 
-function llmEnabled(): boolean {
-  return (
-    Boolean(process.env.GEMINI_API_KEY) &&
-    process.env.NODE_ENV !== "test" &&
-    process.env.LLM_ROUTING_ENABLED !== "false"
-  );
-}
-
-let model: ChatGoogleGenerativeAI | null = null;
-function getModel(): ChatGoogleGenerativeAI | null {
-  if (!llmEnabled()) return null;
-  if (!model) {
-    model = new ChatGoogleGenerativeAI({
-      model: process.env.GEMINI_MODEL ?? "gemini-2.0-flash",
-      apiKey: process.env.GEMINI_API_KEY,
-      temperature: 0,
-      maxRetries: 1
-    });
-  }
-  return model;
-}
-
 async function llmMatch(items: Faq[], message: string): Promise<Faq | null> {
-  const m = getModel();
+  const m = getChatModel();
   if (!m || items.length === 0) return null;
   const numbered = items.map((f, i) => `${i + 1}. ${f.question}`).join("\n");
   const prompt =
