@@ -58,9 +58,27 @@ export async function initDatabase(): Promise<void> {
     CREATE TABLE IF NOT EXISTS business_config (
       business_id TEXT PRIMARY KEY,
       chatbot_enabled INTEGER NOT NULL DEFAULT 1,
+      welcome_message TEXT,
+      escalation_message TEXT,
       updated_at INTEGER NOT NULL
     )
   `);
+
+  // Bring pre-existing databases up to the current shape. SQLite has no
+  // ADD COLUMN IF NOT EXISTS, so check the current columns first.
+  const configColumns = new Set(
+    (sqlite.query("PRAGMA table_info(business_config)").all() as { name: string }[]).map(
+      (column) => column.name
+    )
+  );
+  for (const [name, type] of [
+    ["welcome_message", "TEXT"],
+    ["escalation_message", "TEXT"]
+  ]) {
+    if (!configColumns.has(name)) {
+      sqlite.exec(`ALTER TABLE business_config ADD COLUMN ${name} ${type}`);
+    }
+  }
 
   db.run(sql`
     CREATE TABLE IF NOT EXISTS faqs (

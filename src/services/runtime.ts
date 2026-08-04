@@ -1,7 +1,7 @@
 import type { ChatRequest, ChatResponse, EngineAction, SessionState } from "../types";
 import { executeFlow } from "../engine/executor";
 import { getSmartBranchResolver } from "../engine/smartRouter";
-import { getActiveFlowForBusiness, getFlow, parseFlowJson, isChatbotEnabled } from "./flows";
+import { getActiveFlowForBusiness, getFlow, parseFlowJson, isChatbotEnabled, getConfig } from "./flows";
 import { getActiveSession, createSession, updateSession, parseState } from "./sessions";
 import { matchFaq } from "./faqs";
 import * as leadClient from "./leadClient";
@@ -17,7 +17,13 @@ const GREETING_RE =
 // LangGraph-backed branch routing (keyword → LLM → default). Singleton.
 const branchResolver = getSmartBranchResolver();
 
-function humanHandoff(text: string): ChatResponse {
+/**
+ * Hands the conversation to a human. The owner's configured escalation message
+ * wins over the caller's default wording — the dashboard promises that whatever
+ * they type here is what the customer sees.
+ */
+function humanHandoff(businessId: string, fallback: string): ChatResponse {
+  const text = getConfig(businessId).escalation_message?.trim() || fallback;
   return { success: true, messages: [{ type: "text", text }], escalated: true };
 }
 
@@ -25,8 +31,15 @@ function isGreeting(message: string): boolean {
   return GREETING_RE.test(message.trim());
 }
 
-/** A friendly greeting that guides the customer, using the business name if available. */
+/**
+ * A friendly greeting that guides the customer. The owner's configured welcome
+ * message wins; otherwise fall back to the business name carried in the active
+ * flow's variables, then to a bare greeting.
+ */
 function greetingText(businessId: string): string {
+  const configured = getConfig(businessId).welcome_message?.trim();
+  if (configured) return configured;
+
   const flow = getActiveFlowForBusiness(businessId, "service_inquiry");
   let name = "";
   if (flow) {
@@ -52,14 +65,14 @@ export async function handleChat(req: ChatRequest): Promise<ChatResponse> {
 
   // Chatbot disabled → hand to a human; leads still work.
   if (!isChatbotEnabled(businessId)) {
-    return humanHandoff("Let me connect you with our team who can help you directly.");
+    return humanHandoff(businessId, "Let me connect you with our team who can help you directly.");
   }
 
   // Explicit request for a human at any point.
   if (ESCALATION_RE.test(req.message)) {
     const existing = getActiveSession(businessId, messengerId);
     if (existing) updateSession(existing.id, { completed: true, escalated: true });
-    return humanHandoff("Sure — I'll connect you with a team member right away.");
+    return humanHandoff(businessId, "Sure — I'll connect you with a team member right away.");
   }
 
   // Resume an in-progress guided-flow session, or start a new interaction.
@@ -86,7 +99,7 @@ export async function handleChat(req: ChatRequest): Promise<ChatResponse> {
 
     flowRow = getActiveFlowForBusiness(businessId, "service_inquiry");
     if (!flowRow) {
-      return humanHandoff("Thanks for your message! Our team will get back to you shortly.");
+      return humanHandoff(businessId, "Thanks for your message! Our team will get back to you shortly.");
     }
 
     const initialState: SessionState = { variables: {} };

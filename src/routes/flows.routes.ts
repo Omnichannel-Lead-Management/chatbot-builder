@@ -11,7 +11,7 @@ import {
   validateFlowDefinition,
   toFlowDto,
   getConfig,
-  setChatbotEnabled,
+  updateConfig,
   SECTOR_TEMPLATES
 } from "../services/flows";
 
@@ -134,6 +134,14 @@ export const flowRoutes = new Elysia({ prefix: "/api" })
   }))
   .patch(
     "/businesses/:businessId/config",
-    ({ params, body }) => ({ success: true, config: setChatbotEnabled(params.businessId, body.chatbot_enabled) }),
-    { body: t.Object({ chatbot_enabled: t.Boolean() }) }
+    ({ params, body }) => ({ success: true, config: updateConfig(params.businessId, body) }),
+    {
+      // Every field optional: the dashboard PATCHes the toggle and the message
+      // copy from two different controls, independently.
+      body: t.Object({
+        chatbot_enabled: t.Optional(t.Boolean()),
+        welcome_message: t.Optional(t.Nullable(t.String({ maxLength: 1000 }))),
+        escalation_message: t.Optional(t.Nullable(t.String({ maxLength: 1000 })))
+      })
+    }
   );
