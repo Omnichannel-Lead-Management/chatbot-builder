@@ -1,9 +1,7 @@
 import { sqliteTable, integer, text, index } from "drizzle-orm/sqlite-core";
 
 /**
- * Chatbot Flows (chatbot.db)
- * A flow is a graph of nodes stored as JSON. Templates (is_template=1) are sector
- * blueprints; a business gets its own copies when a template is attached.
+ * chatbotFlows -  store the conversation scripts.
  */
 export const chatbotFlows = sqliteTable(
   "chatbot_flows",

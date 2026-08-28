@@ -22,14 +22,13 @@ describe("salon flow multi-turn", () => {
     expect(out.state.awaiting).toBe("package_choice");
   });
 
-  test("turn 2 'premium' branches, scores, reaches booking handoff", async () => {
+  test("turn 2 'premium' branches, scores, then ASKS about booking and waits", async () => {
     const out = await executeFlow({
       flow: salonFlow,
       currentNodeId: "n4",
       state: { variables: {}, awaiting: "package_choice" },
       userMessage: "premium please"
     });
-    expect(out.completed).toBe(true);
     expect(out.state.variables.package_choice).toBe("premium please");
     expect(out.messages.some((m) => m.text.includes("Premium includes"))).toBe(true);
     const scoreAction = out.actions.find((a) => a.type === "update_lead_score");
@@ -38,18 +37,66 @@ describe("salon flow multi-turn", () => {
       expect(scoreAction.score_increment).toBe(20);
       expect(scoreAction.tags).toContain("premium_interest");
     }
-    expect(out.actions.some((a) => a.type === "trigger_service")).toBe(true);
+    // The booking prompt is a real question now: the flow must stay open so the
+    // customer's answer lands somewhere instead of into a closed session.
+    expect(out.completed).toBe(false);
+    expect(out.state.awaiting).toBe("booking_choice");
+    expect(out.nextNodeId).toBe("n10");
   });
 
-  test("unrecognized reply takes the default branch", async () => {
+  test("unrecognized reply takes the default branch, then asks about booking", async () => {
     const out = await executeFlow({
       flow: salonFlow,
       currentNodeId: "n4",
       state: { variables: {}, awaiting: "package_choice" },
       userMessage: "not sure"
     });
-    expect(out.completed).toBe(true);
     expect(out.messages.some((m) => m.text.includes("tell you about any package"))).toBe(true);
+    expect(out.completed).toBe(false);
+    expect(out.state.awaiting).toBe("booking_choice");
+  });
+
+  test("turn 3 'yes' tags the lead, triggers appointment and escalates", async () => {
+    const out = await executeFlow({
+      flow: salonFlow,
+      currentNodeId: "n10",
+      state: { variables: {}, awaiting: "booking_choice" },
+      userMessage: "yes please"
+    });
+    expect(out.completed).toBe(true);
+    expect(out.escalated).toBe(true); // a human confirms the slot
+    const tagAction = out.actions.find((a) => a.type === "set_tags");
+    expect(tagAction).toBeDefined();
+    if (tagAction?.type === "set_tags") {
+      expect(tagAction.tags).toContain("booking_requested");
+    }
+    expect(out.actions.some((a) => a.type === "trigger_service")).toBe(true);
+  });
+
+  test("turn 3 'no thanks' closes politely without escalating", async () => {
+    const out = await executeFlow({
+      flow: salonFlow,
+      currentNodeId: "n10",
+      state: { variables: {}, awaiting: "booking_choice" },
+      userMessage: "no thanks"
+    });
+    expect(out.completed).toBe(true);
+    expect(out.escalated).toBe(false);
+    expect(out.messages.some((m) => m.text.includes("No problem!"))).toBe(true);
+    expect(out.actions.some((a) => a.type === "set_tags")).toBe(false);
+  });
+
+  test("a bare time like '9.30am' is treated as yes, not as gibberish", async () => {
+    const out = await executeFlow({
+      flow: salonFlow,
+      currentNodeId: "n10",
+      state: { variables: {}, awaiting: "booking_choice" },
+      userMessage: "9.30am"
+    });
+    expect(out.escalated).toBe(true);
+    expect(out.state.variables.booking_choice).toBe("9.30am");
+    const tagAction = out.actions.find((a) => a.type === "set_tags");
+    expect(tagAction).toBeDefined();
   });
 
   test("without quick-reply support, options fold into text", async () => {

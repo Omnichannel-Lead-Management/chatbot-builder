@@ -32,6 +32,10 @@ So the core is a **deterministic JSON flow engine**. **LangGraph** is added on t
 sectors — can make the bot answer its **own predefined questions with zero coding**, via a
 per-business **FAQ** config (plain *question → answer* pairs the owner types in). See **§16**.
 
+**Final working touches (§17):** greeting handling (so "hi" doesn't dump prices), seeded demo
+FAQs, a browser **chat widget** to talk to the bot, and the Gemini model that actually has
+quota — apply **§17** too for the real customer experience. All of this is verified working.
+
 ---
 
 ## 1. Project setup
@@ -81,8 +85,11 @@ APPOINTMENT_SERVICE_URL=http://localhost:3005
 DEFAULT_BUSINESS_ID=biz_demo_salon
 # LangGraph smart routing (optional). With a key, messy replies are routed by Gemini;
 # without one (or LLM_ROUTING_ENABLED=false) it falls back to keyword matching.
+# NOTE: put your REAL key in .env (git-ignored), NOT here — Bun loads .env, and
+# .env.example is committed to git. Pick a model that has free-tier quota (see §17.1):
+# gemini-flash-latest worked for us when gemini-2.0-flash returned "limit: 0".
 GEMINI_API_KEY=
-GEMINI_MODEL=gemini-2.0-flash
+GEMINI_MODEL=gemini-flash-latest
 LLM_ROUTING_ENABLED=true
 ```
 
@@ -1070,7 +1077,8 @@ describe("attachTemplate + validation", () => {
 });
 ```
 
-**Run:** `bun test` → **21 pass** across 3 files.
+**Run:** `bun test` → **21 pass** across 3 files. *(With §16 FAQ tests + §17 greeting tests
+added, the final suite is **30 pass** across 4 files.)*
 
 > **Trick:** setting `NODE_ENV=test` disables the lead client *and* the LangGraph LLM node,
 > so every test is offline and deterministic.
@@ -1366,3 +1374,280 @@ curl -s -X POST http://localhost:3003/chat -H 'Content-Type: application/json' \
 - **Works for any business** → FAQs are per `business_id`; the three sector flows are optional.
 - **"No invented answers"** → the LLM only *matches* a message to a predefined question; the
   answer text is always the owner's.
+
+---
+
+## 17. Corrections & final working version (what makes the real client demo work)
+
+These four things were added/fixed **after** the core build (§1–§16) once we drove the bot like
+a real customer. Apply them on top of everything above. All are verified working live.
+
+### 17.1 Use a Gemini model that has quota + keep the key in `.env`
+
+Two gotchas that stop the AI from working:
+
+1. **Bun loads `.env`, never `.env.example`.** `.env` is git-ignored (secrets stay local);
+   `.env.example` is committed. So put your real key in **`.env`** — a key in `.env.example`
+   is *both* ignored by the app *and* leaked to git.
+2. **Free-tier quota is per-model.** `gemini-2.0-flash` returned `429 … limit: 0` on our
+   project (no free quota), but **`gemini-flash-latest` worked**. Set that in `.env`:
+   ```bash
+   # chatbot-builder/.env  (git-ignored — real values live here)
+   GEMINI_API_KEY=your_real_key_here
+   GEMINI_MODEL=gemini-flash-latest
+   LLM_ROUTING_ENABLED=true
+   ```
+   The `AQ.…` key prefix is normal (Google's newer format) — it's the quota, not the key.
+
+Quick key test (create `_check.ts`, run `bun run _check.ts`, then delete it):
+```ts
+import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
+const m = new ChatGoogleGenerativeAI({ model: process.env.GEMINI_MODEL, apiKey: process.env.GEMINI_API_KEY, maxRetries: 0 });
+try { console.log("OK:", (await m.invoke("say OK")).content); } catch (e) { console.log("FAIL:", e instanceof Error ? e.message : e); }
+```
+A `429 … limit: 0` = try another model; an "API key not valid" = bad key. Remember: the bot
+works fully **without** the LLM (keyword matching + FAQs), so this is never blocking.
+
+### 17.2 Greeting handling — stop "hi"/"hello" from launching the pricing flow
+
+**The bug:** saying "hello" started the multi-turn pricing flow; your *next* message was then
+read as the answer to "which package?", giving an irrelevant reply. **Fix:** treat a message
+that is *only* a greeting as a greeting (don't start a flow, don't create a session).
+
+In `src/services/runtime.ts`, add the regex near the other constants:
+```ts
+// Matches a message that is ONLY a greeting (so "hi, how much?" still flows normally).
+const GREETING_RE =
+  /^(hi+|hey+|hello+|helo+|yo+|howdy|greetings|good\s+(morning|afternoon|evening|day)|hi\s+there|hello\s+there|hey\s+there)[\s!.,]*$/i;
+```
+Add these helpers (after `humanHandoff`):
+```ts
+function isGreeting(message: string): boolean {
+  return GREETING_RE.test(message.trim());
+}
+
+/** A friendly greeting that guides the customer, using the business name if available. */
+function greetingText(businessId: string): string {
+  const flow = getActiveFlowForBusiness(businessId, "service_inquiry");
+  let name = "";
+  if (flow) {
+    try { name = parseFlowJson(flow).variables?.business_name ?? ""; } catch { /* ignore */ }
+  }
+  const hello = name ? `Hi there! 👋 Welcome to ${name}.` : "Hi there! 👋";
+  return `${hello} How can I help you today? You can ask about our prices, opening hours, location, or the services we offer.`;
+}
+```
+Then, at the **top of the `if (!session) { … }` block** (before the FAQ check from §16.3):
+```ts
+if (!session) {
+  // A plain greeting → greet and guide, don't launch the pricing flow.
+  if (isGreeting(req.message)) {
+    return { success: true, messages: [{ type: "text", text: greetingText(businessId) }], escalated: false };
+  }
+
+  // No conversation in progress → try the owner's predefined FAQs (no-code path).
+  const faq = await matchFaq(businessId, req.message);
+  if (faq) return { success: true, messages: [{ type: "text", text: faq.answer }], escalated: false };
+
+  flowRow = getActiveFlowForBusiness(businessId, "service_inquiry");   // ← existing line
+  // …existing "start guided flow / escalate" logic continues unchanged…
+}
+```
+
+### 17.3 Seed demo FAQs so the bot answers real questions out of the box
+
+Different questions only give different answers if FAQs exist. Seed a realistic set for the
+demo salon. In `src/services/seed.ts`, add the import + data:
+```ts
+import { listFaqs, createFaq } from "./faqs";
+
+const DEMO_FAQS = [
+  { question: "What are your opening hours?", answer: "We're open 9 AM – 6 PM, Monday to Saturday. Closed on Sundays.", keywords: ["hours", "open", "opening", "timing", "close", "closing"] },
+  { question: "Where are you located?", answer: "We're at 123 Galle Road, Colombo 03. Parking is available right next door.", keywords: ["location", "located", "address", "where", "directions", "find you"] },
+  { question: "What services do you offer?", answer: "We offer haircuts, styling, hair treatments, and coloring — bundled into our Basic, Standard, and Premium packages.", keywords: ["services", "offer", "provide"] },
+  { question: "Do you do hair coloring?", answer: "Yes! Hair coloring starts at Rs. 2,500 depending on length and style.", keywords: ["color", "colour", "dye", "highlight"] },
+  { question: "How can I pay?", answer: "We accept cash and all major credit and debit cards.", keywords: ["pay", "payment", "card", "cash"] },
+  { question: "Do I need an appointment?", answer: "Walk-ins are welcome, but booking ahead guarantees your slot — just let us know a time!", keywords: ["appointment", "booking", "reserve", "slot", "walk in", "walk-in"] }
+];
+```
+Then at the end of `seedTemplates()` (after the salon-flow attach), add per-question idempotent
+seeding (so it fills in missing FAQs without duplicating or clobbering the owner's):
+```ts
+  const existingQuestions = new Set(
+    listFaqs(DEFAULT_BUSINESS_ID).map((f) => f.question.trim().toLowerCase())
+  );
+  let added = 0;
+  for (const f of DEMO_FAQS) {
+    if (existingQuestions.has(f.question.trim().toLowerCase())) continue;
+    createFaq({ business_id: DEFAULT_BUSINESS_ID, ...f });
+    added += 1;
+  }
+  if (added > 0) console.log(`🌱 Seeded ${added} demo FAQs for "${DEFAULT_BUSINESS_ID}"`);
+```
+
+### 17.4 Web chat widget — talk to the bot like a real customer
+
+The realistic solo demo (the proposal's "web chat widget" channel). Create
+`src/routes/demo.routes.ts`:
+```ts
+import { Elysia } from "elysia";
+
+/** Built-in web chat widget. Open http://localhost:3003/demo?businessId=<id> */
+function page(businessId: string): string {
+  const bid = JSON.stringify(businessId);
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chat with the bot</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:520px;margin:1.5rem auto;padding:0 1rem;color:#1a1a1a}
+  h2{font-size:1.1rem} small{color:#666;font-weight:400}
+  #log{border:1px solid #e5e5e5;border-radius:10px;height:62vh;overflow-y:auto;padding:1rem;background:#fafafa}
+  .row{display:flex;margin:.4rem 0} .row.user{justify-content:flex-end}
+  .bubble{max-width:76%;padding:.5rem .8rem;border-radius:14px;white-space:pre-wrap;line-height:1.35}
+  .user .bubble{background:#2563eb;color:#fff;border-bottom-right-radius:3px}
+  .bot .bubble{background:#fff;border:1px solid #e0e0e0;border-bottom-left-radius:3px}
+  .qr{display:flex;flex-wrap:wrap;gap:.4rem;margin:.2rem 0 .6rem}
+  .qr button{border:1px solid #2563eb;background:#fff;color:#2563eb;border-radius:16px;padding:.3rem .7rem;cursor:pointer;font:inherit}
+  .esc{font-size:.8rem;color:#b45309;text-align:center;margin:.4rem}
+  #bar{display:flex;gap:.5rem;margin-top:.6rem}
+  #msg{flex:1;padding:.6rem;border:1px solid #ccc;border-radius:8px;font:inherit}
+  #send{padding:.6rem 1rem;border:0;border-radius:8px;background:#2563eb;color:#fff;cursor:pointer;font:inherit}
+</style></head>
+<body>
+<h2>Chat with the bot <small id="who"></small></h2>
+<div id="log"></div>
+<div id="bar"><input id="msg" placeholder='Type a message… e.g. "what are your prices?"' autocomplete="off"><button id="send">Send</button></div>
+<script>
+  const businessId = ${bid};
+  const messengerId = 'web_' + Math.random().toString(36).slice(2, 10);
+  document.getElementById('who').textContent = '(' + businessId + ')';
+  const log = document.getElementById('log');
+  const input = document.getElementById('msg');
+  function bubble(text, who){
+    const row = document.createElement('div'); row.className = 'row ' + who;
+    const b = document.createElement('div'); b.className = 'bubble'; b.textContent = text;
+    row.appendChild(b); log.appendChild(row); log.scrollTop = log.scrollHeight;
+  }
+  function quickReplies(options){
+    const wrap = document.createElement('div'); wrap.className = 'qr';
+    options.forEach(function(o){
+      const btn = document.createElement('button'); btn.textContent = o.label;
+      btn.addEventListener('click', function(){ wrap.remove(); send(o.value || o.label); });
+      wrap.appendChild(btn);
+    });
+    log.appendChild(wrap); log.scrollTop = log.scrollHeight;
+  }
+  async function send(text){
+    const t = (text || '').trim(); if(!t) return;
+    bubble(t, 'user'); input.value = ''; input.disabled = true;
+    try{
+      const r = await fetch('/chat', { method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ message: t, messenger_id: messengerId, business_id: businessId, platform: 'web',
+          platform_capabilities: {quick_replies:true, url_buttons:false, lists:false, max_quick_replies:3} }) });
+      const j = await r.json();
+      (j.messages || []).forEach(function(m){
+        bubble(m.text, 'bot');
+        if(m.type === 'interactive' && m.quick_replies && m.quick_replies.length) quickReplies(m.quick_replies);
+      });
+      if(j.escalated){ const e = document.createElement('div'); e.className = 'esc'; e.textContent = '— handed off to a human agent —'; log.appendChild(e); }
+    }catch(err){ bubble('[network error: ' + err + ']', 'bot'); }
+    input.disabled = false; input.focus();
+  }
+  document.getElementById('send').addEventListener('click', function(){ send(input.value); });
+  input.addEventListener('keydown', function(e){ if(e.key === 'Enter') send(input.value); });
+  bubble('👋 Send a message to start — try "what are your prices?" or "where are you located?"', 'bot');
+</script>
+</body></html>`;
+}
+
+export const demoRoutes = new Elysia().get("/demo", ({ query, set }) => {
+  set.headers["content-type"] = "text/html; charset=utf-8";
+  const businessId = typeof query.businessId === "string" && query.businessId ? query.businessId : "biz_demo_salon";
+  return page(businessId);
+});
+```
+
+### 17.5 Final `src/index.ts` — mount every route
+
+The complete wiring (replaces the §11 version; adds `faqRoutes`, `adminRoutes`, `demoRoutes`):
+```ts
+import { Elysia } from "elysia";
+import { initDatabase } from "./db";
+import { seedTemplates } from "./services/seed";
+import { chatRoutes } from "./routes/chat.routes";
+import { flowRoutes } from "./routes/flows.routes";
+import { faqRoutes } from "./routes/faqs.routes";
+import { adminRoutes } from "./routes/admin.routes";
+import { demoRoutes } from "./routes/demo.routes";
+import { healthRoutes } from "./routes/health.routes";
+
+const PORT = Number(process.env.PORT ?? 3003);
+await initDatabase();
+seedTemplates();
+
+const app = new Elysia()
+  .get("/", () => ({ name: "chatbot-builder", version: "1.0.0" }))
+  .use(healthRoutes).use(adminRoutes).use(demoRoutes).use(chatRoutes).use(flowRoutes).use(faqRoutes)
+  .onError(({ code, error, set }) => {
+    if (code === "VALIDATION") { set.status = 400; return { success: false, error: error.message }; }
+    if (code === "NOT_FOUND") { set.status = 404; return { success: false, error: "Not found" }; }
+    set.status = 500; return { success: false, error: error instanceof Error ? error.message : "Internal server error" };
+  })
+  .listen(PORT);
+
+console.log(`🤖 Chatbot Builder listening on http://localhost:${PORT}`);
+export default app;
+export type App = typeof app;
+```
+
+### 17.6 Extra tests
+
+Add two greeting tests to `src/services/runtime.test.ts`, and change the old "no configured
+flow" test to use a **non-greeting** message (otherwise it's now answered as a greeting):
+```ts
+describe("greeting handling", () => {
+  test("a plain greeting is answered without launching the pricing flow", async () => {
+    const res = await handleChat({ message: "hello", messenger_id: "u_greet", business_id: "biz_demo_salon" });
+    expect(res.escalated).toBe(false);
+    expect(res.messages.length).toBe(1);
+    expect(res.messages[0]?.text.toLowerCase()).toContain("how can i help");
+  });
+  test("a greeting with a real question still runs normally", async () => {
+    const res = await handleChat({ message: "hi, what are your prices?", messenger_id: "u_greet2", business_id: "biz_demo_salon" });
+    expect(res.messages.some((m) => m.text.includes("packages"))).toBe(true);
+  });
+});
+describe("no configured flow", () => {
+  test("a business with no flow/FAQ hands off to a human", async () => {
+    const res = await handleChat({ message: "do you have any slots this weekend?", messenger_id: "u_none", business_id: "biz_empty" });
+    expect(res.escalated).toBe(true);
+  });
+});
+```
+Full suite is now **30 pass across 4 files**.
+
+### 17.7 Real-life testing (verified) — do this to see it working
+
+```bash
+cd chatbot-builder
+bun install
+cp .env.example .env      # then put your real GEMINI_API_KEY in .env
+bun run dev               # logs: DB init, "Attached salon flow", "Seeded 6 demo FAQs"
+```
+Open the **chat widget**: `http://localhost:3003/demo?businessId=biz_demo_salon` and try:
+
+| You type | What happens | Proves |
+|----------|--------------|--------|
+| `hi` | Friendly greeting + menu (no price dump) | Greeting fix (§17.2) |
+| `what are your opening hours?` | "9 AM – 6 PM…" | FAQ keyword match |
+| `what time do you shut?` | "9 AM – 6 PM…" (no keyword "shut") | **FAQ semantic match via Gemini** |
+| `where are you?` | "123 Galle Road…" | FAQ |
+| `what are your prices?` | packages + Basic/Standard/Premium buttons | Guided flow (C2) |
+| `the fancy expensive one` (turn 2) | routes to **Premium** | **LLM branch routing (C10)** |
+| `I want a human` | "— handed off to a human agent —" | Escalation (C6) |
+
+Owner side (no-code): `http://localhost:3003/admin?businessId=biz_demo_salon` → add a
+question/answer → ask it in `/demo`. Works for **any** `businessId` (try `biz_mycafe`).
+
+All rows above were verified live on this project (30 tests green; Gemini semantic FAQ +
+branch routing confirmed with `gemini-flash-latest`).

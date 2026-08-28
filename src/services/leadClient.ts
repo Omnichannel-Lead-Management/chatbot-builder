@@ -11,7 +11,11 @@ function disabled(): boolean {
   return process.env.NODE_ENV === "test" || process.env.LEAD_INTEGRATION_ENABLED === "false";
 }
 
-async function send<T>(method: "POST" | "PATCH", path: string, body: unknown): Promise<T | null> {
+async function send<T>(
+  method: "GET" | "POST" | "PATCH",
+  path: string,
+  body?: unknown
+): Promise<T | null> {
   if (disabled()) return null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
@@ -19,7 +23,7 @@ async function send<T>(method: "POST" | "PATCH", path: string, body: unknown): P
     const res = await fetch(`${LEAD_MANAGER_URL}${path}`, {
       method,
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal
     });
     if (!res.ok) return null;
@@ -34,7 +38,7 @@ async function send<T>(method: "POST" | "PATCH", path: string, body: unknown): P
 
 interface LeadResponse {
   success: boolean;
-  lead?: { id: string; score: number };
+  lead?: { id: string; score: number; tags?: string[] };
 }
 
 export interface CreateLeadParams {
@@ -44,6 +48,8 @@ export interface CreateLeadParams {
   service_interest?: string;
   premium_interest?: boolean;
   tags?: string[];
+  /** Lets Lead Manager apply its own +20 "appointment booked" scoring rule. */
+  appointment_booked?: boolean;
 }
 
 export async function createLead(
@@ -57,6 +63,7 @@ export async function createLead(
     service_interest: params.service_interest,
     premium_interest: params.premium_interest,
     tags: params.tags,
+    appointment_booked: params.appointment_booked,
     autoAssign: true
   });
   if (data?.lead) return { leadId: data.lead.id, score: data.lead.score };
@@ -75,4 +82,30 @@ export async function updateLeadScore(
     tags
   });
   return data?.lead?.score ?? null;
+}
+
+/**
+ * Add tags to an existing lead without dropping the ones already on it — Lead
+ * Manager's PATCH replaces the whole array, so merge before writing. Used when
+ * a booking is confirmed part-way through a conversation that has already
+ * tagged the lead (e.g. premium_interest).
+ */
+export async function addTags(
+  leadId: string,
+  businessId: string,
+  tags: string[],
+  scoreIncrement = 0
+): Promise<void> {
+  const current = await send<LeadResponse>(
+    "GET",
+    `/api/leads/${leadId}?businessId=${encodeURIComponent(businessId)}`
+  );
+  if (!current?.lead) return;
+  const merged = [...new Set([...(current.lead.tags ?? []), ...tags])];
+  const score = Math.max(0, Math.min(100, current.lead.score + scoreIncrement));
+  await send("PATCH", `/api/leads/${leadId}`, {
+    business_id: businessId,
+    tags: merged,
+    score
+  });
 }

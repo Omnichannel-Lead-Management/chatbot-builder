@@ -1,0 +1,44 @@
+# Dependencies — the image runs its own `bun install`. Copying the host's
+# node_modules over it mixes Windows-built packages into a Linux image.
+node_modules/
+
+# Secrets — never bake the API keys into a built image.
+.env
+.env.*
+!.env.example
+
+# Local database files; the container uses the /data volume instead.
+data/
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+
+# Logs
+logs/
+*.log
+
+# Git
+.git/
+.gitignore
+
+# Documentation
+README.md
+BUILD_GUIDE.md
+docs/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+dist/
+build/
+
+# Testing — not needed at runtime
+*.test.ts
+*.spec.ts
