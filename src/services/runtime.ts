@@ -58,6 +58,30 @@ function greetingText(businessId: string): string {
  * runs the guided flow, applies best-effort lead/appointment side-effects,
  * persists the session, and returns the platform response contract.
  */
+/**
+ * Records an enquiry as a lead without starting a flow. Best-effort: lead-manager
+ * being unreachable must never stop the customer getting their answer, and
+ * lead-manager deduplicates per messenger so repeat questions do not pile up.
+ */
+async function captureEnquiry(
+  businessId: string,
+  messengerId: string,
+  platform: string,
+  message: string
+): Promise<void> {
+  try {
+    await leadClient.createLead({
+      business_id: businessId,
+      messenger_id: messengerId,
+      platform,
+      service_interest: message.slice(0, 120),
+      premium_interest: PREMIUM_RE.test(message)
+    });
+  } catch {
+    // leadClient already logs; answering the customer matters more.
+  }
+}
+
 export async function handleChat(req: ChatRequest): Promise<ChatResponse> {
   const businessId = req.business_id ?? DEFAULT_BUSINESS_ID;
   const platform = req.platform ?? "web";
@@ -94,11 +118,19 @@ export async function handleChat(req: ChatRequest): Promise<ChatResponse> {
     // No conversation in progress → try the owner's predefined FAQs (no-code path).
     const faq = await matchFaq(businessId, req.message);
     if (faq) {
+      // Answering and capturing are not alternatives. This used to return
+      // early, so every enquiry the FAQ could answer — including pricing and
+      // package questions, which the LLM matcher catches readily — was
+      // answered and captured as nothing.
+      await captureEnquiry(businessId, messengerId, platform, req.message);
       return { success: true, messages: [{ type: "text", text: faq.answer }], escalated: false };
     }
 
     flowRow = getActiveFlowForBusiness(businessId, "service_inquiry");
     if (!flowRow) {
+      // Same reasoning: a business with no flow configured would otherwise
+      // drop every enquiry it received.
+      await captureEnquiry(businessId, messengerId, platform, req.message);
       return humanHandoff(businessId, "Thanks for your message! Our team will get back to you shortly.");
     }
 
