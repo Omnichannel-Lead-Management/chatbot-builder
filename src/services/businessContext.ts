@@ -27,6 +27,16 @@ interface CacheEntry {
 
 const cache = new Map<string, CacheEntry>();
 
+/**
+ * The gateway requires a credential on `/api/` routes. Sibling services have no
+ * user session, so they present the shared internal token instead.
+ */
+function internalAuthHeaders(): Record<string, string> {
+  const token = process.env.INTERNAL_SERVICE_TOKEN?.trim();
+  return token ? { "X-Internal-Token": token } : {};
+}
+
+
 /** Exposed for tests and for invalidating after a profile save. */
 export function clearBusinessContextCache(businessId?: string): void {
   if (businessId) cache.delete(businessId);
@@ -58,6 +68,7 @@ export async function getBusinessContext(businessId: string): Promise<BusinessCo
 
   try {
     const res = await fetch(`${GATEWAY_URL}/api/businesses/${encodeURIComponent(businessId)}`, {
+      headers: internalAuthHeaders(),
       signal: controller.signal
     });
     if (res.ok) {
