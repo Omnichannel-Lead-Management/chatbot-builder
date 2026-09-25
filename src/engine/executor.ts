@@ -50,7 +50,12 @@ export function matchBranch(node: BranchNode, message: string): string | null {
   return fallback;
 }
 
-function questionMessage(
+/**
+ * Render a question node exactly as the flow would ask it. Exported so the
+ * runtime can re-ask the current question after answering an FAQ mid-flow,
+ * without the customer losing their place.
+ */
+export function renderQuestion(
   node: QuestionNode,
   flow: FlowDefinition,
   state: SessionState,
@@ -116,7 +121,7 @@ export async function executeFlow(input: ExecuteInput): Promise<ExecuteOutput> {
         break;
       }
       case "question": {
-        messages.push(questionMessage(node, flow, state, supportsQuickReplies));
+        messages.push(renderQuestion(node, flow, state, supportsQuickReplies));
         state.awaiting = node.store_as ?? node.id;
         // Pause: the next user message resumes at this question's `next`.
         return {

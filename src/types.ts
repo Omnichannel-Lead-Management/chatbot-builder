@@ -127,6 +127,13 @@ export interface SessionState {
   variables: Record<string, string>;
   awaiting?: string; // variable name the next user message should fill
   lead?: { id?: string; score?: number };
+  /**
+   * Set while a booking is being made. `collected` accumulates what the
+   * customer has said about the date/time so far, because the Appointment
+   * service parses each message on its own — sending "tuesday" alone after
+   * "9.30am" would otherwise lose the time.
+   */
+  booking?: { collected: string };
 }
 
 export type EngineAction =
