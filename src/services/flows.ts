@@ -167,6 +167,11 @@ export function attachTemplate(businessId: string, sector: string, createdBy?: s
 }
 
 // ---- per-business config -------------------------------------------------
+/**
+ * This table is the single source of truth for `chatbot_enabled`. The gateway
+ * keeps a column of the same name on its own `businesses` row for display, and
+ * writes through to here on every change — see gateway businesses.routes.ts.
+ */
 export function getConfig(businessId: string): BusinessConfig {
   const existing = db
     .select()
@@ -174,23 +179,63 @@ export function getConfig(businessId: string): BusinessConfig {
     .where(eq(businessConfig.business_id, businessId))
     .get();
   if (existing) return existing;
-  return { business_id: businessId, chatbot_enabled: true, updated_at: 0 };
+  return {
+    business_id: businessId,
+    chatbot_enabled: true,
+    welcome_message: null,
+    escalation_message: null,
+    updated_at: 0
+  };
 }
 
 export function isChatbotEnabled(businessId: string): boolean {
   return getConfig(businessId).chatbot_enabled;
 }
 
-export function setChatbotEnabled(businessId: string, enabled: boolean): BusinessConfig {
+export interface ConfigPatch {
+  chatbot_enabled?: boolean;
+  welcome_message?: string | null;
+  escalation_message?: string | null;
+}
+
+/** Empty/whitespace copy clears the override so the runtime default returns. */
+function normalizeCopy(value: string | null | undefined, current: string | null): string | null {
+  if (value === undefined) return current;
+  if (value === null) return null;
+  const trimmed = value.trim();
+  return trimmed === "" ? null : trimmed;
+}
+
+export function updateConfig(businessId: string, patch: ConfigPatch): BusinessConfig {
+  const current = getConfig(businessId);
   const now = Date.now();
+
+  const next = {
+    business_id: businessId,
+    chatbot_enabled: patch.chatbot_enabled ?? current.chatbot_enabled,
+    welcome_message: normalizeCopy(patch.welcome_message, current.welcome_message),
+    escalation_message: normalizeCopy(patch.escalation_message, current.escalation_message),
+    updated_at: now
+  };
+
   db.insert(businessConfig)
-    .values({ business_id: businessId, chatbot_enabled: enabled, updated_at: now })
+    .values(next)
     .onConflictDoUpdate({
       target: businessConfig.business_id,
-      set: { chatbot_enabled: enabled, updated_at: now }
+      set: {
+        chatbot_enabled: next.chatbot_enabled,
+        welcome_message: next.welcome_message,
+        escalation_message: next.escalation_message,
+        updated_at: now
+      }
     })
     .run();
+
   return getConfig(businessId);
+}
+
+export function setChatbotEnabled(businessId: string, enabled: boolean): BusinessConfig {
+  return updateConfig(businessId, { chatbot_enabled: enabled });
 }
 
 export { SECTOR_TEMPLATES };

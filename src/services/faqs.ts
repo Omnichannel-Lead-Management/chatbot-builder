@@ -1,7 +1,8 @@
 import { eq } from "drizzle-orm";
 import { db } from "../db";
 import { faqs, type Faq } from "../db/schema";
-import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
+import { getChatModel } from "./llm";
+import { describeBusiness, getBusinessContext } from "./businessContext";
 
 /**
  * FAQ service — the no-code configuration surface (proposal requirement).
@@ -93,33 +94,15 @@ function keywordMatch(items: Faq[], message: string): Faq | null {
   return null;
 }
 
-function llmEnabled(): boolean {
-  return (
-    Boolean(process.env.GEMINI_API_KEY) &&
-    process.env.NODE_ENV !== "test" &&
-    process.env.LLM_ROUTING_ENABLED !== "false"
-  );
-}
-
-let model: ChatGoogleGenerativeAI | null = null;
-function getModel(): ChatGoogleGenerativeAI | null {
-  if (!llmEnabled()) return null;
-  if (!model) {
-    model = new ChatGoogleGenerativeAI({
-      model: process.env.GEMINI_MODEL ?? "gemini-2.0-flash",
-      apiKey: process.env.GEMINI_API_KEY,
-      temperature: 0,
-      maxRetries: 1
-    });
-  }
-  return model;
-}
-
-async function llmMatch(items: Faq[], message: string): Promise<Faq | null> {
-  const m = getModel();
+async function llmMatch(items: Faq[], message: string, businessId: string): Promise<Faq | null> {
+  const m = getChatModel();
   if (!m || items.length === 0) return null;
   const numbered = items.map((f, i) => `${i + 1}. ${f.question}`).join("\n");
+  // The owner's profile description helps disambiguate similarly worded
+  // questions; it is omitted entirely when they haven't written one.
+  const context = describeBusiness(await getBusinessContext(businessId));
   const prompt =
+    (context ? `${context}\n` : "") +
     `A customer asked: "${message}"\n` +
     `The business's predefined questions:\n${numbered}\n` +
     `Reply with ONLY the number of the question that best matches, or "NONE". Do not invent an answer.`;
@@ -138,5 +121,5 @@ async function llmMatch(items: Faq[], message: string): Promise<Faq | null> {
 export async function matchFaq(businessId: string, message: string): Promise<Faq | null> {
   const items = listFaqs(businessId).filter((f) => f.enabled);
   if (items.length === 0) return null;
-  return keywordMatch(items, message) ?? (await llmMatch(items, message));
+  return keywordMatch(items, message) ?? (await llmMatch(items, message, businessId));
 }

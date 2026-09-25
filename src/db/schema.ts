@@ -55,6 +55,10 @@ export const chatbotSessions = sqliteTable(
 export const businessConfig = sqliteTable("business_config", {
   business_id: text("business_id").primaryKey(),
   chatbot_enabled: integer("chatbot_enabled", { mode: "boolean" }).notNull().default(true),
+  // Owner-authored copy. Null (not "") means "never configured" — the runtime
+  // then falls back to its built-in wording rather than sending an empty reply.
+  welcome_message: text("welcome_message"),
+  escalation_message: text("escalation_message"),
   updated_at: integer("updated_at").notNull()
 });
 

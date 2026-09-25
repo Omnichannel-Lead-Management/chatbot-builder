@@ -83,14 +83,16 @@ DATABASE_PATH=./data/chatbot.db
 LEAD_MANAGER_URL=http://localhost:3002
 APPOINTMENT_SERVICE_URL=http://localhost:3005
 DEFAULT_BUSINESS_ID=biz_demo_salon
-# LangGraph smart routing (optional). With a key, messy replies are routed by Gemini;
-# without one (or LLM_ROUTING_ENABLED=false) it falls back to keyword matching.
-# NOTE: put your REAL key in .env (git-ignored), NOT here — Bun loads .env, and
-# .env.example is committed to git. Pick a model that has free-tier quota (see §17.1):
-# gemini-flash-latest worked for us when gemini-2.0-flash returned "limit: 0".
-GEMINI_API_KEY=
-GEMINI_MODEL=gemini-flash-latest
+# LangGraph smart routing (optional). With credentials, messy replies are routed by
+# Gemini; without them (or LLM_ROUTING_ENABLED=false) it falls back to keyword matching.
+# Gemini is reached through Vertex AI using Application Default Credentials —
+# `gcloud auth application-default login` locally, the VM's service account on GCP.
+GOOGLE_CLOUD_PROJECT=omnichannel-vertex
+GOOGLE_CLOUD_LOCATION=us-central1
+GEMINI_MODEL=gemini-2.5-flash
 LLM_ROUTING_ENABLED=true
+# Fallback when not on GCP; used only if GOOGLE_CLOUD_PROJECT is unset.
+# GEMINI_API_KEY=
 ```
 
 ### `drizzle.config.ts`
@@ -793,16 +795,13 @@ function keywordMatch(conds: BranchCondition[], msg: string): string | null {
 }
 function defaultNext(conds: BranchCondition[]): string | null { for (const c of conds) if ("default" in c && c.default) return c.next; return null; }
 function keywordsOf(conds: BranchCondition[]): string[] { return conds.flatMap((c) => ("keyword" in c ? [c.keyword] : [])); }
-function llmEnabled(): boolean { return Boolean(process.env.GEMINI_API_KEY) && process.env.NODE_ENV !== "test" && process.env.LLM_ROUTING_ENABLED !== "false"; }
+// The model itself lives in `src/services/llm.ts`, shared with the FAQ matcher:
+//   getChatModel() → ChatVertexAI when GOOGLE_CLOUD_PROJECT is set (Application
+//   Default Credentials), else ChatGoogleGenerativeAI with GEMINI_API_KEY, else null.
+import { getChatModel, llmEnabled } from "../services/llm";
 
-let model: ChatGoogleGenerativeAI | null = null;
-function getModel(): ChatGoogleGenerativeAI | null {
-  if (!llmEnabled()) return null;
-  if (!model) model = new ChatGoogleGenerativeAI({ model: process.env.GEMINI_MODEL ?? "gemini-2.0-flash", apiKey: process.env.GEMINI_API_KEY, temperature: 0, maxRetries: 1 });
-  return model;
-}
 async function classifyWithLlm(message: string, conds: BranchCondition[], sector?: string): Promise<string | null> {
-  const m = getModel(); const options = keywordsOf(conds);
+  const m = getChatModel(); const options = keywordsOf(conds);
   if (!m || options.length === 0) return null;
   const prompt = `You route a customer's reply to the correct option in a ${sector ?? "small business"} chatbot.\n` +
     `Customer said: "${message}"\nOptions: ${options.join(", ")}\n` +
@@ -1111,10 +1110,12 @@ curl -s "http://localhost:3002/api/leads?businessId=biz_demo_salon"   # lead sco
 Expected: turn 1 creates a lead (score **30**), turn 2 "premium" bumps it to **50** with the
 `premium_interest` tag, all propagated into the Lead Manager over HTTP.
 
-### LangGraph check (needs a real key)
-Put `GEMINI_API_KEY=...` in `.env`, restart, then send a *messy* reply that has no literal
-keyword — e.g. `{"message":"the fancy expensive one"}` on turn 2 — and confirm it routes to the
-premium branch (without a key it goes to the default branch).
+### LangGraph check (needs real credentials)
+Put `GOOGLE_CLOUD_PROJECT=omnichannel-vertex` in `.env` (with ADC available — see §Env),
+restart, then send a *messy* reply that has no literal keyword — e.g.
+`{"message":"the fancy expensive one"}` on turn 2 — and confirm it routes to the premium
+branch (without credentials it goes to the default branch). The startup log line
+`[llm] Gemini via Vertex AI project=… model=…` confirms which backend is in use.
 
 ---
 
@@ -1235,15 +1236,10 @@ function keywordMatch(items: Faq[], message: string): Faq | null {
   return null;
 }
 
-function llmEnabled() { return Boolean(process.env.GEMINI_API_KEY) && process.env.NODE_ENV !== "test" && process.env.LLM_ROUTING_ENABLED !== "false"; }
-let model: ChatGoogleGenerativeAI | null = null;
-function getModel() {
-  if (!llmEnabled()) return null;
-  if (!model) model = new ChatGoogleGenerativeAI({ model: process.env.GEMINI_MODEL ?? "gemini-2.0-flash", apiKey: process.env.GEMINI_API_KEY, temperature: 0, maxRetries: 1 });
-  return model;
-}
+import { getChatModel } from "./llm";   // shared Vertex AI / Gemini model, see §Env
+
 async function llmMatch(items: Faq[], message: string): Promise<Faq | null> {
-  const m = getModel(); if (!m || items.length === 0) return null;
+  const m = getChatModel(); if (!m || items.length === 0) return null;
   const numbered = items.map((f, i) => `${i + 1}. ${f.question}`).join("\n");
   const prompt = `A customer asked: "${message}"\nThe business's predefined questions:\n${numbered}\n` +
     `Reply with ONLY the number of the question that best matches, or "NONE". Do not invent an answer.`;

@@ -10,7 +10,7 @@ import type {
 } from "../types";
 import { executeFlow, renderQuestion } from "../engine/executor";
 import { getSmartBranchResolver } from "../engine/smartRouter";
-import { getActiveFlowForBusiness, getFlow, parseFlowJson, isChatbotEnabled } from "./flows";
+import { getActiveFlowForBusiness, getFlow, parseFlowJson, isChatbotEnabled, getConfig } from "./flows";
 import { getActiveSession, createSession, updateSession, parseState } from "./sessions";
 import { matchFaq } from "./faqs";
 import * as leadClient from "./leadClient";
@@ -52,7 +52,13 @@ const TIME_HINT_RE =
 // LangGraph-backed branch routing (keyword → LLM → default). Singleton.
 const branchResolver = getSmartBranchResolver();
 
-function humanHandoff(text: string): ChatResponse {
+/**
+ * Hands the conversation to a human. The owner's configured escalation message
+ * wins over the caller's default wording — the dashboard promises that whatever
+ * they type here is what the customer sees.
+ */
+function humanHandoff(businessId: string, fallback: string): ChatResponse {
+  const text = getConfig(businessId).escalation_message?.trim() || fallback;
   return { success: true, messages: [{ type: "text", text }], escalated: true };
 }
 
@@ -60,8 +66,15 @@ function isGreeting(message: string): boolean {
   return GREETING_RE.test(message.trim());
 }
 
-/** A friendly greeting that guides the customer, using the business name if available. */
+/**
+ * A friendly greeting that guides the customer. The owner's configured welcome
+ * message wins; otherwise fall back to the business name carried in the active
+ * flow's variables, then to a bare greeting.
+ */
 function greetingText(businessId: string): string {
+  const configured = getConfig(businessId).welcome_message?.trim();
+  if (configured) return configured;
+
   const flow = getActiveFlowForBusiness(businessId, "service_inquiry");
   let name = "";
   if (flow) {
@@ -285,6 +298,30 @@ function answersCurrentStep(
  * runs the guided flow, applies best-effort lead/appointment side-effects,
  * persists the session, and returns the platform response contract.
  */
+/**
+ * Records an enquiry as a lead without starting a flow. Best-effort: lead-manager
+ * being unreachable must never stop the customer getting their answer, and
+ * lead-manager deduplicates per messenger so repeat questions do not pile up.
+ */
+async function captureEnquiry(
+  businessId: string,
+  messengerId: string,
+  platform: string,
+  message: string
+): Promise<void> {
+  try {
+    await leadClient.createLead({
+      business_id: businessId,
+      messenger_id: messengerId,
+      platform,
+      service_interest: message.slice(0, 120),
+      premium_interest: PREMIUM_RE.test(message)
+    });
+  } catch {
+    // leadClient already logs; answering the customer matters more.
+  }
+}
+
 export async function handleChat(req: ChatRequest): Promise<ChatResponse> {
   const businessId = req.business_id ?? DEFAULT_BUSINESS_ID;
   const platform = req.platform ?? "web";
@@ -292,14 +329,14 @@ export async function handleChat(req: ChatRequest): Promise<ChatResponse> {
 
   // Chatbot disabled → hand to a human; leads still work.
   if (!isChatbotEnabled(businessId)) {
-    return humanHandoff("Let me connect you with our team who can help you directly.");
+    return humanHandoff(businessId, "Let me connect you with our team who can help you directly.");
   }
 
   // Explicit request for a human at any point.
   if (ESCALATION_RE.test(req.message)) {
     const existing = getActiveSession(businessId, messengerId);
     if (existing) updateSession(existing.id, { completed: true, escalated: true });
-    return humanHandoff("Sure — I'll connect you with a team member right away.");
+    return humanHandoff(businessId, "Sure — I'll connect you with a team member right away.");
   }
 
   // Explicit "cancel" / "start over" abandons the guided flow cleanly.
@@ -346,7 +383,7 @@ export async function handleChat(req: ChatRequest): Promise<ChatResponse> {
 
       if (!booked) {
         updateSession(session.id, { completed: true, escalated: true });
-        return humanHandoff(bookingAckText(businessId));
+        return humanHandoff(businessId, bookingAckText(businessId));
       }
 
       if (booked.confirmed) {
@@ -439,6 +476,11 @@ export async function handleChat(req: ChatRequest): Promise<ChatResponse> {
     // No conversation in progress → try the owner's predefined FAQs (no-code path).
     const faq = await matchFaq(businessId, req.message);
     if (faq) {
+      // Answering and capturing are not alternatives. This used to return
+      // early, so every enquiry the FAQ could answer — including pricing and
+      // package questions, which the LLM matcher catches readily — was
+      // answered and captured as nothing.
+      await captureEnquiry(businessId, messengerId, platform, req.message);
       return { success: true, messages: [{ type: "text", text: faq.answer }], escalated: false };
     }
 
@@ -451,7 +493,10 @@ export async function handleChat(req: ChatRequest): Promise<ChatResponse> {
 
     flowRow = getActiveFlowForBusiness(businessId, "service_inquiry");
     if (!flowRow) {
-      return humanHandoff("Thanks for your message! Our team will get back to you shortly.");
+      // Same reasoning: a business with no flow configured would otherwise
+      // drop every enquiry it received.
+      await captureEnquiry(businessId, messengerId, platform, req.message);
+      return humanHandoff(businessId, "Thanks for your message! Our team will get back to you shortly.");
     }
 
     const initialState: SessionState = { variables: {} };
